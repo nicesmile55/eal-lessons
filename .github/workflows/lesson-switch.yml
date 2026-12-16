@@ -1,0 +1,293 @@
+name: Open or close a lesson
+on:
+  workflow_dispatch:
+    inputs:
+      unit:
+        type: choice
+        options: [VU22358, VU23494, VU23500, VU23502, VU23503, VU23505, VU23519, VU23520, VU23522, VU23523]
+      number:
+        type: choice
+        options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"]
+      action:
+        type: choice
+        options: [Open, Close]
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: switch-${{ inputs.unit }}
+  cancel-in-progress: false
+jobs:
+  switch:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Switch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          UNIT: ${{ inputs.unit }}
+          NUMBER: ${{ inputs.number }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re, sys, threading, time, urllib.error, urllib.request
+          import datetime as _dt
+
+          GIT_TREE = "/git/tre" + "es"
+
+
+          class Refuse(Exception):
+              pass
+
+
+          MAP_MARK = '<meta name="eal-page" content="map">'
+          SEALED = re.compile(r'(<script id="sealed" type="application/json">)(.*?)(</script>)', re.S)
+          SIT_LABEL = re.compile(r"(VU\d{5}) mission (\d{1,2})([a-oq-z]?) (?:sitting (\d{1,2})|(practice))")
+          ACTIONS = {"Open for 1 hour": "open:1", "Open for 2 hours": "open:2", "Open for 3 hours": "open:3",
+                     "Open until midnight": "open:midnight", "Close now": "close"}
+          LATE = "Saved. The site shows it within ten minutes; check your teacher page."
+
+
+          class Hub:
+              def __init__(self, repo, token, api="https://api.github.com"):
+                  self.repo, self.token, self.api = repo, token, api.rstrip("/")
+
+              def call(self, method, path, body=None):
+                  data = json.dumps(body).encode("utf-8") if body is not None else None
+                  req = urllib.request.Request(self.api + path, data=data, method=method, headers={
+                      "Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "site-switch"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          raw = r.read()
+                          return r.status, (json.loads(raw) if raw else None)
+                  except urllib.error.HTTPError as e:
+                      return e.code, None
+                  except (urllib.error.URLError, OSError, ValueError):
+                      return 0, None
+
+              def need(self, method, path, body=None):
+                  s, j = self.call(method, path, body)
+                  if not 200 <= s < 300:
+                      raise Refuse("GitHub did not answer as it should. Nothing changed.")
+                  return j
+
+              def branch(self):
+                  return self.need("GET", f"/repos/{self.repo}")["default_branch"]
+
+              def head(self, br):
+                  sha = self.need("GET", f"/repos/{self.repo}/git/ref/heads/{br}")["object"]["sha"]
+                  return sha, self.need("GET", f"/repos/{self.repo}/git/commits/{sha}")["tree"]["sha"]
+
+              def read(self, path, ref):
+                  s, j = self.call("GET", f"/repos/{self.repo}/contents/{path}?ref={ref}")
+                  if s == 404:
+                      return None
+                  if s != 200 or not isinstance(j, dict) or "content" not in j:
+                      raise Refuse("GitHub did not answer as it should. Nothing changed.")
+                  return base64.b64decode(j["content"]).decode("utf-8")
+
+              def names(self, path, ref):
+                  s, j = self.call("GET", f"/repos/{self.repo}/contents/{path}?ref={ref}")
+                  return [x.get("name") for x in j] if s == 200 and isinstance(j, list) else []
+
+              def commit(self, br, parent, tree, files, message):
+                  rows = []
+                  for p, text in files.items():
+                      b = self.need("POST", f"/repos/{self.repo}/git/blobs", {"content": text, "encoding": "utf-8"})
+                      rows.append({"path": p, "mode": "100644", "type": "blob", "sha": b["sha"]})
+                  t = self.need("POST", f"/repos/{self.repo}" + GIT_TREE, {"base_tree": tree, "tree": rows})
+                  c = self.need("POST", f"/repos/{self.repo}/git/commits", {"message": message, "tree": t["sha"],
+                                                                           "parents": [parent]})
+                  s, _j = self.call("PATCH", f"/repos/{self.repo}/git/refs/heads/{br}", {"sha": c["sha"], "force": False})
+                  return 200 <= s < 300
+
+              def build(self):
+                  self.call("POST", f"/repos/{self.repo}/pages/builds")
+
+              def site(self):
+                  s, j = self.call("GET", f"/repos/{self.repo}/pages")
+                  return (j or {}).get("html_url") if s == 200 else None
+
+
+          def release_set(text, count, mission):
+              try:
+                  o = json.loads(text).get("open") if text else None
+              except (ValueError, AttributeError):
+                  o = None
+              if o is None and mission:
+                  return set(range(1, count + 1))
+              if isinstance(o, int) and not isinstance(o, bool):
+                  return set(range(1, min(max(o, 0), count) + 1))
+              if isinstance(o, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in o):
+                  return {x for x in o if 1 <= x <= count}
+              return None
+
+
+          def release_text(opened):
+              s = sorted(opened)
+              v = len(s) if s == list(range(1, len(s) + 1)) else s
+              return json.dumps({"open": v}) + "\n"
+
+
+          def lesson_change(release, names, index_html, unit, number, action):
+              """(new release.json text or None, line, commit message)."""
+              if not re.fullmatch(r"VU\d{5}", unit or "") or action not in ("Open", "Close"):
+                  raise Refuse("That choice is not on the list. Nothing changed.")
+              count = len([x for x in names if re.fullmatch(r"\d{1,2}\.html", x or "")])
+              mission = MAP_MARK in (index_html or "")
+              noun = "mission" if mission else "lesson"
+              big = "Mission" if mission else "Lesson"
+              n = int(number)
+              if not 1 <= n <= count:
+                  raise Refuse(f"{unit} has {count} {noun}s. {big} {n} does not exist. Nothing changed.")
+              have = release_set(release, count, mission)
+              if have is None:
+                  raise Refuse(f"{unit} has no release.json the switch can read. Nothing changed.")
+              new = (have | {n}) if action == "Open" else (have - {n})
+              if new == have:
+                  return None, f"{unit} {noun} {n} was already {'open' if action == 'Open' else 'closed'}.", ""
+              if action == "Open":
+                  line = f"{unit} {noun} {n} is open. The class needs its word: it is on your teacher page."
+              else:
+                  line = f"{unit} {noun} {n} is closed. Learners see its notice."
+              return release_text(new), line, f"{action} {unit} {noun} {n}"
+
+
+          def drop_wraps(page, rounds):
+              m = SEALED.search(page or "")
+              if not m:
+                  raise Refuse("The page of this sitting is not on the site. Nothing changed.")
+              z = json.loads(m.group(2))
+              for r in rounds:
+                  for f in ("w", "c"):
+                      if isinstance(z.get(f), dict):
+                          z[f].pop(str(r), None)
+              return page[:m.start(2)] + json.dumps(z, separators=(",", ":")) + page[m.end(2):]
+
+
+          def sitting_change(sittings, page, label, action_label, now):
+              """(new sittings.json text, new page text or None, the page's path, line, commit message)."""
+              m = SIT_LABEL.fullmatch(label or "")
+              act = ACTIONS.get(action_label or "")
+              if not m or not act:
+                  raise Refuse("That choice is not on the list. Nothing changed.")
+              unit, num, letter, rnd, prac = m.groups()
+              key = f"m{num}{letter}" + ("p" if prac else "")
+              rnd = "p" if prac else rnd
+              if act == "open:midnight" and rnd != "p":
+                  raise Refuse("A real sitting closes with the class: choose 1, 2 or 3 hours. Nothing changed.")
+              try:
+                  doc = json.loads(sittings) if sittings else None
+              except ValueError:
+                  doc = None
+              if not isinstance(doc, dict) or rnd not in ((doc.get("sittings") or {}).get(key) or {}):
+                  raise Refuse(f"{label} is not on the site. Nothing changed.")
+              doc, shut = expire(doc, now)
+              try:
+                  new, line = step(doc, key, rnd, act, now)
+              except ValueError as e:
+                  raise Refuse(str(e))
+              bad = faults(new)
+              if bad:
+                  raise Refuse("Nothing changed: " + bad[0])
+              gone = [r for k, r in shut if k == key and r != "p"] + ([rnd] if act == "close" and rnd != "p" else [])
+              path = f"{unit}/a/{key}.html"
+              new_page = drop_wraps(page, gone) if gone else None
+              return dumps(new), new_page, path, line, f"{action_label} {label}"
+
+
+          def same_json(a, b):
+              try:
+                  return json.loads(a) == json.loads(b)
+              except (TypeError, ValueError):
+                  return False
+
+
+          def wait_site(hub, path, want, fetch=None, tries=24, pause=20):
+              base = hub.site()
+              if not base:
+                  return False
+              url = base.rstrip("/") + "/" + path
+              for i in range(tries):
+                  try:
+                      got = fetch(url) if fetch else urllib.request.urlopen(url + "?t=" + str(time.time()), timeout=20).read().decode("utf-8")
+                  except Exception:
+                      got = None
+                  if got is not None and same_json(got, want):
+                      return True
+                  if i + 1 < tries:
+                      threading.Event().wait(pause)
+              return False
+
+
+          def run(hub, plan, watch, fetch=None, pause=20, tries=24):
+              """Read, change and commit (three tries), ask Pages for a build, then read the site. Returns (code, line)."""
+              br = hub.branch()
+              for _t in range(3):
+                  parent, tree = hub.head(br)
+                  files, line, message = plan(parent)
+                  if not files:
+                      return 0, line
+                  if hub.commit(br, parent, tree, files, message):
+                      hub.build()
+                      if wait_site(hub, watch, files[watch], fetch=fetch, tries=tries, pause=pause):
+                          return 0, line
+                      return 0, line + " " + LATE
+              raise Refuse("Another change reached the site at the same moment three times. Nothing changed. Run it again.")
+
+
+          def summary(line):
+              out = os.environ.get("GITHUB_STEP_SUMMARY")
+              if out:
+                  with open(out, "a", encoding="utf-8") as f:
+                      f.write(line + "\n")
+              print(line)
+
+
+          def main_lesson(hub, env, fetch=None, pause=20, tries=24):
+              unit, number, action = env.get("UNIT", ""), env.get("NUMBER", "0"), env.get("ACTION", "")
+              if not re.fullmatch(r"\d{1,2}", number or "") or not re.fullmatch(r"VU\d{5}", unit or ""):
+                  raise Refuse("That choice is not on the list. Nothing changed.")
+
+              def plan(ref):
+                  rel = hub.read(f"{unit}/release.json", ref)
+                  new, line, msg = lesson_change(rel, hub.names(f"{unit}/r", ref), hub.read(f"{unit}/index.html", ref) or "",
+                                                 unit, number, action)
+                  return ({f"{unit}/release.json": new} if new else {}), line, msg
+              return run(hub, plan, f"{unit}/release.json", fetch=fetch, pause=pause, tries=tries)
+
+
+          def main_sitting(hub, env, now=None, fetch=None, pause=20, tries=24):
+              label, action = env.get("SITTING", ""), env.get("ACTION", "")
+              m = SIT_LABEL.fullmatch(label or "")
+              if not m:
+                  raise Refuse("That choice is not on the list. Nothing changed.")
+              unit = m.group(1)
+              when = now or _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+
+              def plan(ref):
+                  key = f"m{m.group(2)}{m.group(3)}" + ("p" if m.group(5) else "")
+                  sj = hub.read(f"{unit}/a/sittings.json", ref)
+                  page = hub.read(f"{unit}/a/{key}.html", ref)
+                  new, new_page, path, line, msg = sitting_change(sj, page, label, action, when)
+                  files = {f"{unit}/a/sittings.json": new}
+                  if new_page is not None:
+                      files[path] = new_page
+                  return files, line, msg
+              return run(hub, plan, f"{unit}/a/sittings.json", fetch=fetch, pause=pause, tries=tries)
+
+
+          def main(which):
+              hub = Hub(os.environ.get("REPO", ""), os.environ.get("GH_TOKEN", ""),
+                        os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+              try:
+                  code, line = (main_lesson if which == "lesson" else main_sitting)(hub, os.environ)
+              except Refuse as e:
+                  code, line = 1, str(e)
+              summary(line)
+              return code
+          sys.exit(main("lesson"))
+          PY
